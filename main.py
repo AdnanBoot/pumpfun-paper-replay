@@ -1,282 +1,234 @@
-"""Deterministic Pump.fun 6h paper-replay trading bot.
+"""Selective mature-momentum paper bot for the pump.fun 6h replay.
 
-Selective mature rolling-momentum bot for the pumpfun-replay/v2 harness
-(`pumpfun-forward-6h`, ranked by net PnL, 10 SOL paper capital).
-
-How it works: the replay hands the bot one batch of chain events at a
-time, and the bot answers each batch with a list of orders (a "hello"
-message first tells it the caps, the seed and the fee schedule; every
-later batch carries the slot, the events, the marks and the fills).
-The bot keeps a rolling trade tape per mint and only buys a curve that
-has already lived a while (900+ slots), sits in a mid-size real-reserve
-band (5-60 SOL), and shows a fresh burst of broad-based buying: 6+
-distinct buyers and 2+ SOL net inflow in a 40-slot window, price up
-5-50% in that window and still within 4% of its rolling high. One
-trade per mint. Every position is capped by constant-product
-take-profit (+20%) / stop-loss (-6%), a 1200-slot max hold, and a
-400-slot dead-coin exit. Integer-only lamport arithmetic; no clock,
-no randomness, no network, no model calls — the same batch always
-produces the same orders, so the grader's two executions agree
-byte for byte.
-
-Parameters were tuned by offline sweep on the kit's dev window
-(~70 variants across momentum / completion-runner / reversion
-families; the house pilot baselines score -9.44 / -3.94 / -0.48 SOL
-on the same window): dev net PnL +0.1215 SOL over 47 round trips /
-47 distinct mints, max drawdown 2.0% — well inside the guardrails
-(20+ mints with a >= 0.01 SOL round trip, drawdown <= 50%).
-Dev PnL is positive but modest and chunk 2 of the window is negative,
-stated plainly: the final 6h window is a fresh draw, so this is a
-free lottery ticket with the best configuration the sweep found.
+The bot watches every new bonding curve and only steps in once a coin
+has proven it can hold attention: it is old enough to have a history,
+its real reserves sit in a mid-size band, and the last short window
+shows fresh money coming in from several different buyers while the
+price climbs toward its recent high. Each entry risks one small fixed
+stake and leaves on a take-profit, a stop-loss, or a maximum hold.
+Everything is standard library only and fully deterministic: no clock,
+no randomness, no environment reads.
 """
 
 import os
 import sys
+from collections import deque
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+_VENDOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+if _VENDOR_DIR not in sys.path:
+    sys.path.insert(0, _VENDOR_DIR)
 
-import makefun_bot  # noqa: E402
+import makefun_bot
 
-PARAMS = {
-    # entry: curve maturity and size band
-    "min_age_slots": 900,
-    "min_real_quote": 5_000_000_000,   # 5 SOL
-    "max_real_quote": 60_000_000_000,  # 60 SOL
-    # entry: rolling momentum window
-    "window_slots": 40,
-    "min_window_buys": 6,
-    "min_window_buyers": 6,
-    "min_window_net": 2_000_000_000,  # 2 SOL net buys in window
-    "win_up_min_pct": 105,            # price up at least 5% in window
-    "win_up_max_pct": 150,            # ... but not more than 50%
-    "near_high_pct": 96,              # still within 4% of the window high
-    # sizing: the 0.12 SOL stake doubles as a liquidity filter — the
-    # harness caps each buy at 1% of a curve's real reserves, so a curve
-    # must hold >= 12 SOL before this bot can take a full stake in it.
-    "stake_lamports": 120_000_000,    # 0.12 SOL per buy
-    "min_buy_lamports": 120_000_000,  # 0.12 SOL
-    "max_slippage_bps": 10_000,
-    # exits
-    "take_profit_pct": 120,           # sell at 120% of cost
-    "stop_loss_pct": 94,              # sell at 94% of cost
-    "max_hold_slots": 1200,
-    "dead_coin_slots": 400,
-}
+SOL = makefun_bot.LAMPORTS_PER_SOL
 
-PCT = 100
-
-# Insertion-ordered dict: mint -> {first_slot, trades, bought, entry_slot}.
-# Each trade tuple: (slot, is_buy, sol_amount, user, vq, vt).
-mint_info = {}
+# --- strategy knobs (all in lamports / slots / ratios) ---
+STAKE = 12 * SOL // 100            # 0.12 SOL per entry
+MIN_BUY = 5 * SOL // 100           # ignore fills smaller than this
+SLIPPAGE_BPS = 10000
+WINDOW = 40                        # rolling window, in slots
+MIN_SPAN = 30                      # window must cover at least this many slots
+MIN_AGE = 900                      # coin must be at least this old, in slots
+RESERVE_LOW = 5 * SOL              # real quote reserves band, lower end
+RESERVE_HIGH = 60 * SOL            # real quote reserves band, upper end
+MIN_INFLOW = 3 * SOL               # net buy inflow over the window
+MIN_BUYERS = 8                     # distinct buyers over the window
+RISE_MIN = 1.08                    # price now vs window start, lower end
+RISE_MAX = 1.35                    # price now vs window start, upper end
+NEAR_HIGH = 0.96                   # price now must be this close to window high
+TAKE_PROFIT = 1.20                 # exit when price reaches this multiple of entry
+STOP_LOSS = 0.94                   # exit when price falls to this multiple of entry
+MAX_HOLD = 1200                    # exit after this many slots, whatever the price
 
 
-def _info(mint, slot):
-    info = mint_info.get(mint)
-    if info is None:
-        info = {"first_slot": slot, "trades": [], "bought": False, "entry_slot": None}
-        mint_info[mint] = info
-    return info
+class CoinLog:
+    """Short rolling history for one mint: recent trades and prices."""
+
+    __slots__ = ("first_slot", "trades", "prices")
+
+    def __init__(self, first_slot):
+        self.first_slot = first_slot
+        # entries are (slot, is_buy, sol_lamports, user)
+        self.trades = deque()
+        # entries are (slot, price), price = virtual quote / virtual token
+        self.prices = deque()
 
 
-def _price_pct(num_vq, num_vt, den_vq, den_vt):
-    """Price(num) / price(den) in percent, integer math only."""
-    if den_vq <= 0 or den_vt <= 0 or num_vq <= 0 or num_vt <= 0:
-        return 0
-    return (num_vq * den_vt * PCT) // (den_vq * num_vt)
+# mint -> CoinLog, kept in first-seen order (insertion order is deterministic)
+_LOGS = {}
+# mints already bought once; never enter the same mint twice
+_ENTERED = set()
+# mint -> (entry price, entry slot) for open positions
+_OPEN = {}
 
 
-def _window_signal(info, slot):
-    """True when the rolling trade tape shows broad, fresh buying."""
-    p = PARAMS
-    trades = info["trades"]
-    if len(trades) < p["min_window_buys"]:
+def _curve_price(curve):
+    """Current price of a curve from its virtual reserves, or None."""
+    if curve is None:
+        return None
+    tokens = curve.virtual_token_reserves
+    if tokens <= 0:
+        return None
+    return curve.virtual_quote_reserves / tokens
+
+
+def _trim(log, now):
+    """Drop log entries older than the rolling window."""
+    edge = now - WINDOW
+    while log.trades and log.trades[0][0] < edge:
+        log.trades.popleft()
+    while log.prices and log.prices[0][0] < edge:
+        log.prices.popleft()
+
+
+def _note_batch(state, batch):
+    """Fold this batch's events and marks into the per-mint logs."""
+    now = state.slot
+    touched = set()
+    for event in batch["events"]:
+        mint = event["mint"]
+        touched.add(mint)
+        log = _LOGS.get(mint)
+        if log is None:
+            log = _LOGS[mint] = CoinLog(now)
+        kind = event["event"]
+        if kind == "TradeEvent":
+            log.trades.append(
+                (int(event["slot"]), bool(event["is_buy"]), int(event["sol_amount"]), event["user"])
+            )
+            tokens = int(event["virtual_token_reserves"])
+            quote = int(event["virtual_quote_reserves"])
+            if tokens > 0:
+                log.prices.append((int(event["slot"]), quote / tokens))
+        elif kind == "CreateEvent":
+            tokens = int(event["virtual_token_reserves"])
+            quote = int(event["virtual_quote_reserves"])
+            if tokens > 0:
+                log.prices.append((int(event["slot"]), quote / tokens))
+    for mint in touched:
+        _trim(_LOGS[mint], now)
+
+
+def _looks_ripe(state, mint, log):
+    """True when a mint passes every entry filter right now."""
+    now = state.slot
+    curve = state.curves.get(mint)
+    if curve is None or curve.complete:
         return False
-
-    from_slot = slot - p["window_slots"]
-    buys = 0
-    net_sol = 0
-    buyers = {}
-    start_vq = 0
-    start_vt = 0
-    high_vq = 0
-    high_vt = 1
-    last_vq = 0
-    last_vt = 0
-
-    for t_slot, is_buy, sol_amt, user, vq, vt in trades:
-        if t_slot <= from_slot:
-            start_vq, start_vt = vq, vt
-            continue
-        if start_vq == 0:
-            start_vq, start_vt = vq, vt
-        if is_buy:
-            buys += 1
-            net_sol += sol_amt
-            if user:
-                buyers[user] = True
+    born = curve.created_slot if curve.created_slot is not None else log.first_slot
+    if now - born < MIN_AGE:
+        return False
+    reserves = curve.real_quote_reserves
+    if reserves < RESERVE_LOW or reserves > RESERVE_HIGH:
+        return False
+    _trim(log, now)
+    if not log.prices:
+        return False
+    if log.prices[-1][0] - log.prices[0][0] < MIN_SPAN:
+        return False
+    price_now = _curve_price(curve)
+    if price_now is None or price_now <= 0:
+        return False
+    start_price = log.prices[0][1]
+    if start_price <= 0:
+        return False
+    climb = price_now / start_price
+    if climb < RISE_MIN or climb > RISE_MAX:
+        return False
+    peak = log.prices[0][1]
+    for _, seen_price in log.prices:
+        if seen_price > peak:
+            peak = seen_price
+    if price_now < NEAR_HIGH * peak:
+        return False
+    inflow = 0
+    buyers = set()
+    for _, was_buy, sol, user in log.trades:
+        if was_buy:
+            inflow += sol
+            buyers.add(user)
         else:
-            net_sol -= sol_amt
-        if high_vq == 0 or vq * high_vt > high_vq * vt:
-            high_vq, high_vt = vq, vt
-        last_vq, last_vt = vq, vt
-
-    if buys < p["min_window_buys"] or len(buyers) < p["min_window_buyers"]:
+            inflow -= sol
+    if inflow < MIN_INFLOW:
         return False
-    if net_sol < p["min_window_net"]:
-        return False
-    up = _price_pct(last_vq, last_vt, start_vq, start_vt)
-    if up < p["win_up_min_pct"] or up > p["win_up_max_pct"]:
-        return False
-    near = _price_pct(last_vq, last_vt, high_vq, high_vt)
-    if near < p["near_high_pct"]:
+    if len(buyers) < MIN_BUYERS:
         return False
     return True
 
 
-def _sell_value(curve, tokens):
-    """Quote out (lamports, before fees) for selling tokens at the curve."""
-    vq = curve.virtual_quote_reserves
-    vt = curve.virtual_token_reserves
-    if vq <= 0 or vt <= 0 or tokens <= 0:
-        return 0
-    return vq - (vt * vq) // (vt + tokens)
-
-
-def _check_exits(state, orders, max_orders):
-    p = PARAMS
-    slot = state.slot
-    pending_sells = set()
-    for po in state.pending.values():
-        if po.order.get("side") == "sell":
-            pending_sells.add(po.order["mint"])
-
-    for mint, holding in state.positions.items():
-        if len(orders) >= max_orders:
-            break
-        if mint in pending_sells:
-            continue
-        curve = state.curves.get(mint)
-        if curve is None or curve.complete:
-            continue
-        tokens = holding.token_amount
-        cost = holding.cost_lamports
-        if tokens <= 0 or cost <= 0:
-            continue
-        info = _info(mint, slot)
-        if info["entry_slot"] is None:
-            info["entry_slot"] = slot
-
-        sell = False
-        if slot - info["entry_slot"] >= p["max_hold_slots"]:
-            sell = True
-        elif slot - curve.reserves_slot >= p["dead_coin_slots"]:
-            sell = True
-        else:
-            out = _sell_value(curve, tokens)
-            if out * PCT >= cost * p["take_profit_pct"]:
-                sell = True
-            elif out * PCT <= cost * p["stop_loss_pct"]:
-                sell = True
-
-        if sell:
-            orders.append(
-                {
-                    "side": "sell",
-                    "mint": mint,
-                    "token_amount": tokens,
-                    "max_slippage_bps": p["max_slippage_bps"],
-                }
-            )
-            pending_sells.add(mint)
-
-
-def _check_entries(state, batch, orders, max_orders):
-    p = PARAMS
-    slot = state.slot
-    traded = {}
-
-    for event in batch.get("events", ()):
-        if not isinstance(event, dict):
-            continue
-        mint = event.get("mint")
-        if not mint:
-            continue
-        name = event.get("event")
-        ev_slot = int(event.get("slot", slot))
-        info = _info(mint, ev_slot)
-        if name == "CreateEvent":
-            info["first_slot"] = ev_slot
-        elif name == "TradeEvent":
-            vq = int(event.get("virtual_quote_reserves", 0))
-            vt = int(event.get("virtual_token_reserves", 0))
-            sol_amt = int(event.get("sol_amount", 0))
-            is_buy = bool(event.get("is_buy", False))
-            user = event.get("user", "")
-            if vq > 0 and vt > 0 and sol_amt > 0:
-                info["trades"].append((ev_slot, is_buy, sol_amt, user, vq, vt))
-                traded[mint] = True
-
-    caps = state.hello["caps"]
-    max_positions = caps["max_open_positions"]
-    committed = state.committed_position_count()
-    free_cash = state.free_cash_lamports()
-    tx_fee = state.tx_fee_lamports()
-    prune_before = slot - p["window_slots"] - 5
-
-    for mint in traded:
-        info = mint_info[mint]
-        trades = info["trades"]
-        cut = 0
-        while cut < len(trades) and trades[cut][0] <= prune_before:
-            cut += 1
-        if cut > 0:
-            del trades[:cut]
-
-        if info["bought"]:
-            continue
-        if len(orders) >= max_orders or committed >= max_positions:
-            continue
-        curve = state.curves.get(mint)
-        if curve is None or curve.complete:
-            continue
-        if slot - info["first_slot"] < p["min_age_slots"]:
-            continue
-        rq = curve.real_quote_reserves
-        if not (p["min_real_quote"] <= rq <= p["max_real_quote"]):
-            continue
-        if not _window_signal(info, slot):
-            continue
-
-        max_buy = state.max_buy_lamports(mint)
-        amount = min(p["stake_lamports"], max_buy)
-        if amount < p["min_buy_lamports"]:
-            continue
-        if free_cash < amount + tx_fee:
-            continue
-
-        orders.append(
-            {
-                "side": "buy",
-                "mint": mint,
-                "quote_lamports": amount,
-                "max_slippage_bps": p["max_slippage_bps"],
-            }
-        )
-        info["bought"] = True
-        info["entry_slot"] = slot
-        committed += 1
-        free_cash -= amount + tx_fee
+def _sell_pending(state, mint):
+    """True when a sell for this mint is already in flight."""
+    for pending in state.pending.values():
+        order = pending.order
+        if order["side"] == "sell" and order["mint"] == mint:
+            return True
+    return False
 
 
 def on_batch(state, batch):
-    """Process one batch of the replay and return a list of orders."""
+    _note_batch(state, batch)
+    now = state.slot
+    caps = state.hello["caps"]
+    fee = state.tx_fee_lamports()
+    free = state.free_cash_lamports()
+    room = caps["max_open_positions"] - state.committed_position_count()
     orders = []
-    try:
-        max_orders = state.hello["caps"]["max_orders_per_batch"]
-        _check_exits(state, orders, max_orders)
-        _check_entries(state, batch, orders, max_orders)
-    except Exception:
-        return orders
+
+    # --- exits: take-profit, stop-loss, or hold expiry on open positions ---
+    for mint, holding in list(state.positions.items()):
+        opened = _OPEN.get(mint)
+        if opened is None:
+            if holding.token_amount > 0:
+                _OPEN[mint] = (holding.cost_lamports / holding.token_amount, now)
+            continue
+        entry_price, entry_slot = opened
+        curve = state.curves.get(mint)
+        if curve is None or curve.complete:
+            continue
+        price = _curve_price(curve)
+        if price is None:
+            continue
+        done = (
+            price >= TAKE_PROFIT * entry_price
+            or price <= STOP_LOSS * entry_price
+            or now - entry_slot >= MAX_HOLD
+        )
+        if not done or _sell_pending(state, mint):
+            continue
+        if len(orders) >= caps["max_orders_per_batch"]:
+            break
+        orders.append(
+            {"side": "sell", "mint": mint, "token_amount": holding.token_amount,
+             "max_slippage_bps": SLIPPAGE_BPS}
+        )
+        free -= fee
+
+    # --- entries: one fixed-stake buy per mint that passes every filter ---
+    for event in batch["events"]:
+        if len(orders) >= caps["max_orders_per_batch"] or room <= 0:
+            break
+        mint = event["mint"]
+        if mint in _ENTERED or mint in state.positions:
+            continue
+        log = _LOGS.get(mint)
+        if log is None or not _looks_ripe(state, mint, log):
+            continue
+        ceiling = state.max_buy_lamports(mint)
+        amount = STAKE if STAKE < ceiling else ceiling
+        if amount < MIN_BUY or free < amount + fee:
+            continue
+        orders.append(
+            {"side": "buy", "mint": mint, "quote_lamports": amount,
+             "max_slippage_bps": SLIPPAGE_BPS}
+        )
+        _ENTERED.add(mint)
+        free -= amount + fee
+        room -= 1
+
+    # --- housekeeping: forget positions that are gone ---
+    for mint in list(_OPEN):
+        if mint not in state.positions:
+            del _OPEN[mint]
     return orders
 
 
